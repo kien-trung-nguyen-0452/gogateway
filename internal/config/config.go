@@ -50,16 +50,25 @@ type Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
-		CHHost:     getEnv("CH_HOST", "10.100.120.64"),
+		CHHost:     getEnv("CH_HOST", "10.100.112.47"),
 		CHPort:     getEnvInt("CH_PORT", 9000), // 9000 = native protocol - day chinh la ly do co satellite nay
-		CHUser:     getEnv("CH_USER", "dev"),
-		CHPassword: getEnv("CH_PASSWORD", "123456"),
+		CHUser:     getEnv("CH_USER", "eb_admin"),
+		CHPassword: os.Getenv("CH_PASSWORD"),
 		CHDatabase: getEnv("CH_DATABASE", "eb"),
 		HTTPPort:   getEnv("HTTP_PORT", "8089"),
 		GRPCPort:   getEnv("GRPC_PORT", "9090"),
 
 		SoChiTietTaiKhoanUseStaging: strings.EqualFold(
 			getEnv("SO_CHI_TIET_TAI_KHOAN_DATA_SOURCE", "fact"), "staging"),
+
+		SoChiTietTaiKhoanStagingCompanyIDs: splitCSV(
+			os.Getenv("SO_CHI_TIET_TAI_KHOAN_STAGING_COMPANY_IDS")),
+
+		SoKeToanChiTietQuyTienMatUseStaging: strings.EqualFold(
+			getEnv("SO_KE_TOAN_CHI_TIET_QUY_TIEN_MAT_DATA_SOURCE", "fact"), "staging"),
+
+		SoChiTietVatLieuOpeningBalanceUseCheckpoint: strings.EqualFold(
+			getEnv("SO_CHI_TIET_VAT_LIEU_OPENING_BALANCE_SOURCE", "raw"), "checkpoint"),
 	}
 
 	//
