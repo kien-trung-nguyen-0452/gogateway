@@ -97,6 +97,21 @@ func (s *Service) GetSoChiTiet(ctx context.Context, p QueryParams) ([]Row, int64
 // Day la thay doi CHINH giai quyet van de treo khi bao cao lon (nguyen nhan
 // goc: HTTP/JSON truoc day phai gom het []Row roi json.Marshal 1 cuc).
 func (s *Service) StreamSoChiTiet(ctx context.Context, p QueryParams, onRow func(Row) error) (int64, error) {
+	return s.StreamSoChiTietWithTotal(ctx, p, nil, onRow)
+}
+
+// StreamSoChiTietWithTotal giong StreamSoChiTiet, them onTotal: goi DUNG MOT LAN,
+// TRUOC dong dau tien, voi tong so dong bao cao se phat ra - de client hien tien do
+// "Da tai x/y dong" ngay tu dau. Cung cach voi so-chi-tiet-cac-tai-khoan.
+//
+// Khac so-chi-tiet-cac-tai-khoan: o day Go (va ebwebbe) KHONG sinh them dong nao -
+// moi dong ClickHouse tra ve la mot dong bao cao - nen tong chinh la count() cua
+// cung cau truy van, khong can suy ra them dong tong hop.
+//
+// Cau dem chay SONG SONG voi cau chinh (thoi gian cho them ~ 0 neu cau dem xong truoc
+// dong dau tien). Cau dem loi thi chi ghi log va bo qua onTotal, bao cao van chay
+// binh thuong. onTotal = nil thi khong chay cau dem.
+func (s *Service) StreamSoChiTietWithTotal(ctx context.Context, p QueryParams, onTotal func(int64) error, onRow func(Row) error) (int64, error) {
 	if err := validateParams(p); err != nil {
 		return 0, err
 	}
@@ -105,11 +120,36 @@ func (s *Service) StreamSoChiTiet(ctx context.Context, p QueryParams, onRow func
 
 	start := time.Now()
 
+	// Huy cau dem khi stream ket thuc som (loi, client ngat) - khong de no chay tiep vo ich.
+	countCtx, cancelCount := context.WithCancel(ctx)
+	defer cancelCount()
+	var countCh chan countResult
+	if onTotal != nil {
+		countCh = make(chan countResult, 1)
+		go func() {
+			n, e := s.countRows(countCtx, sql)
+			countCh <- countResult{total: n, err: e}
+		}()
+	}
+
 	rows, err := s.conn.Query(ctx, sql)
 	if err != nil {
 		return 0, fmt.Errorf("query error: %w", err)
 	}
 	defer rows.Close()
+
+	// Doi tong o day - sau khi cau chinh da chay, truoc dong dau tien.
+	if countCh != nil {
+		c := <-countCh
+		if c.err != nil {
+			// Khong co tong thi client chi mat phan "/y" - khong dang lam hong bao cao.
+			log.Printf("so-chi-tiet-vat-lieu-hang-hoa: bo qua tong so dong, cau dem loi: %v", c.err)
+		} else if c.total > 0 {
+			if err := onTotal(c.total); err != nil {
+				return 0, fmt.Errorf("loi gui tong so dong: %w", err)
+			}
+		}
+	}
 
 	for rows.Next() {
 		row, err := scanRow(rows)
@@ -127,6 +167,34 @@ func (s *Service) StreamSoChiTiet(ctx context.Context, p QueryParams, onRow func
 	}
 
 	return time.Since(start).Milliseconds(), nil
+}
+
+type countResult struct {
+	total int64
+	err   error
+}
+
+// countRows dem so dong ma cau truy van bao cao se tra ve.
+func (s *Service) countRows(ctx context.Context, sql string) (int64, error) {
+	var total int64
+	if err := s.conn.QueryRow(ctx, buildCountQuery(sql)).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// buildCountQuery boc cau bao cao thanh SELECT count() FROM (...).
+//
+// query.sql ket thuc bang "SETTINGS ...;" - ca dau ';' lan menh de SETTINGS deu khong
+// duoc nam trong subquery, nen tach ra va dat SETTINGS sau cau ngoai cung. ORDER BY
+// trong subquery van hop le; ClickHouse tu bo buoc sap xep vo ich khi chi can dem.
+func buildCountQuery(sql string) string {
+	body := strings.TrimRight(strings.TrimSpace(sql), "; \t\r\n")
+	settings := ""
+	if i := strings.LastIndex(body, "SETTINGS "); i >= 0 && !strings.Contains(body[i:], ")") {
+		settings, body = body[i:], body[:i]
+	}
+	return "SELECT toInt64(count()) FROM (\n" + body + "\n) " + settings
 }
 
 // buildQuery - tach rieng phan build SQL (truoc day nam thang trong
