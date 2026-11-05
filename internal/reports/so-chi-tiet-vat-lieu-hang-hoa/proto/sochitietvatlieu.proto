@@ -30,6 +30,11 @@ message SoChiTietVatLieuRequest {
   string material_goods_category_id = 11;  // "00000000-..." = khong loc
   bool get_account_has_data = 12;
   bool param_check_all = 13;
+
+  // true = gui them message header total_rows truoc dong dau tien (xem SoChiTietVatLieuRow
+  // .total_rows). Mac dinh false: Go khong chay cau dem - chi man xem bao cao can tong,
+  // ket xuat Excel/PDF thi khong. Client cu khong biet field nay se khong nhan header nao.
+  bool include_total_rows = 14;
 }
 
 // Cac field so lieu (quantity/amount/price) dung STRING, KHONG dung
@@ -105,4 +110,10 @@ message SoChiTietVatLieuRow {
   // DVT chinh - don vi goc cua hang hoa, khong doi khi nguoi dung chon quy doi don vi.
   // Phan biet voi unit_name (18) la don vi DANG hien thi (da quy doi).
   string main_unit_name = 51;
+
+  // Tong so dong bao cao se gui. > 0 nghia la day la message DAU TRANG (header), KHONG
+  // phai dong du lieu: Go gui dung 1 message nhu vay truoc dong dau tien, chi set field
+  // nay. Client phai bo qua message nay khi dung danh sach dong. Cung cach voi
+  // total_rows cua sochitiettaikhoan.proto.
+  int64 total_rows = 52;
 }
