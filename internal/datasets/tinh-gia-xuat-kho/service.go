@@ -17,6 +17,12 @@ import (
 //go:embed query.sql
 var queryTemplate string
 
+//go:embed opening_stock_raw.sql
+var openingStockRawBody string
+
+//go:embed opening_stock_checkpoint.sql
+var openingStockCheckpointBody string
+
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // datePattern định dạng "2026-08-01".
@@ -25,45 +31,69 @@ var datePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 // dateTimePattern định dạng "2026-08-01 00:00:00".
 var dateTimePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
 
-func NewService(conn clickhouse.Conn) *Service {
-	return &Service{conn: conn}
+// slowRequestThreshold: yêu cầu lâu hơn ngưỡng này thì ghi thêm một dòng cảnh báo để dễ lọc log.
+const slowRequestThreshold = 10 * time.Second
+
+func NewService(conn clickhouse.Conn, useCheckpoint bool) *Service {
+	source := "raw (quét toàn bộ eb.repository_ledger)"
+	if useCheckpoint {
+		source = "checkpoint (eb.repository_ledger_checkpoint + phần lẻ raw)"
+	}
+	log.Printf("tinh-gia-xuat-kho: nguồn tồn đầu kỳ = %s [biến môi trường TINH_GIA_XUAT_KHO_OPENING_STOCK_SOURCE]", source)
+	return &Service{conn: conn, useCheckpoint: useCheckpoint}
 }
 
 // GetTinhGiaXuatKho đọc dữ liệu thô phục vụ tính giá xuất kho, trả thẳng danh sách dòng sổ kho.
 func (s *Service) GetTinhGiaXuatKho(ctx context.Context, p RequestBody) ([]Row, error) {
 	if err := validateParams(p); err != nil {
+		log.Printf("repository-ledger: tham số không hợp lệ, companyID = %s: %v", p.CompanyID, err)
 		return nil, err
 	}
 
-	sql := buildQuery(p)
+	sql := buildQuery(p, s.useCheckpoint)
 
+	log.Printf(
+		"repository-ledger: nhận yêu cầu companyID = %s, typeLedger = %d, kỳ %s đến %s, %d kho, %d VTHH, tồn đầu kỳ dùng checkpoint = %t",
+		p.CompanyID, p.TypeLedger, p.FromDate, p.ToDate, len(p.RepositoryIDs), len(p.MaterialGoodsIDs), s.useCheckpoint,
+	)
 	start := time.Now()
 
 	rows, err := s.conn.Query(ctx, sql)
 	if err != nil {
+		log.Printf("repository-ledger: ClickHouse query lỗi sau %d ms, companyID = %s: %v", time.Since(start).Milliseconds(), p.CompanyID, err)
 		return nil, fmt.Errorf("query error: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	queryDuration := time.Since(start)
 
 	// Khởi tạo slice rỗng để JSON encode ra [] thay vì null khi không có dòng nào
 	result := make([]Row, 0)
 	for rows.Next() {
 		row, err := scanRow(rows)
 		if err != nil {
+			log.Printf("repository-ledger: scan lỗi ở dòng %d, companyID = %s: %v", len(result)+1, p.CompanyID, err)
 			return nil, fmt.Errorf("scan error: %w", err)
 		}
 		result = append(result, row)
 	}
 	if err := rows.Err(); err != nil {
+		log.Printf("repository-ledger: đọc dòng lỗi sau %d dòng, companyID = %s: %v", len(result), p.CompanyID, err)
 		return nil, fmt.Errorf("row iteration error: %w", err)
 	}
 
-	log.Printf("repository-ledger: %d dòng, %d ms", len(result), time.Since(start).Milliseconds())
+	total := time.Since(start)
+	log.Printf(
+		"repository-ledger: %d dòng, %d ms (query %d ms, đọc %d ms), companyID = %s",
+		len(result), total.Milliseconds(), queryDuration.Milliseconds(), (total - queryDuration).Milliseconds(), p.CompanyID,
+	)
+	if total > slowRequestThreshold {
+		log.Printf("repository-ledger: CHẬM %d ms (ngưỡng %d ms), companyID = %s, %d dòng", total.Milliseconds(), slowRequestThreshold.Milliseconds(), p.CompanyID, len(result))
+	}
 	return result, nil
 }
 
-// buildQuery thay tham số vào query.sql.
-func buildQuery(requestBody RequestBody) string {
+// buildQuery thay tham số vào query.sql, useCheckpoint quyết định thân nhánh tồn đầu kỳ.
+func buildQuery(requestBody RequestBody, useCheckpoint bool) string {
 	repositoryFilter := ""
 	if len(requestBody.RepositoryIDs) > 0 {
 		repositoryFilter = fmt.Sprintf(
@@ -80,7 +110,13 @@ func buildQuery(requestBody RequestBody) string {
 		)
 	}
 
-	sql := queryTemplate
+	openingStockBody := openingStockRawBody
+	if useCheckpoint {
+		openingStockBody = openingStockCheckpointBody
+	}
+
+	// Ghép thân tồn đầu kỳ trước, vì chính thân đó còn chứa COMPANY_ID, TYPE_LEDGER và FROM_DATE
+	sql := strings.ReplaceAll(queryTemplate, "{{OPENING_STOCK_BODY}}", openingStockBody)
 	sql = strings.ReplaceAll(sql, "{{COMPANY_ID}}", requestBody.CompanyID)
 	sql = strings.ReplaceAll(sql, "{{TYPE_LEDGER}}", fmt.Sprintf("%d", requestBody.TypeLedger))
 	sql = strings.ReplaceAll(sql, "{{FROM_DATE}}", requestBody.FromDate)

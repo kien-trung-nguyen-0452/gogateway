@@ -44,7 +44,17 @@ func (g *GRPCServer) GetSoChiTietVatLieu(req *pb.SoChiTietVatLieuRequest, stream
 		UnitType: int(req.GetUnitType()),
 	}
 
-	_, err := g.service.StreamSoChiTiet(stream.Context(), params, func(row Row) error {
+	// Message dau tien chi mang total_rows (header) de client hien "x/y dong" ngay tu
+	// dau - xem ghi chu field total_rows trong proto.
+	// Chi gui khi client yeu cau (include_total_rows) - ket xuat Excel/PDF khong can tong
+	// nen khong ton them cau dem tren ClickHouse.
+	var onTotal func(int64) error
+	if req.GetIncludeTotalRows() {
+		onTotal = func(total int64) error {
+			return stream.Send(&pb.SoChiTietVatLieuRow{TotalRows: total})
+		}
+	}
+	_, err := g.service.StreamSoChiTietWithTotal(stream.Context(), params, onTotal, func(row Row) error {
 		return stream.Send(rowToProto(row))
 	})
 	if err != nil {
