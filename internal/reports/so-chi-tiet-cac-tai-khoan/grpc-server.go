@@ -36,6 +36,8 @@ func (g *GRPCServer) GetSoChiTietTaiKhoan(
 		GroupSameItem:    int(req.GetGroupSameItem()),
 		IsParentNode:     req.GetIsParentNode(),
 		ClusterID:        req.GetClusterId(),
+
+		AccountingStartDate: req.GetAccountingStartDate(),
 	}
 
 	_, err := g.service.StreamSoChiTiet(stream.Context(), params, func(row Row) error {
