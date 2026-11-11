@@ -36,6 +36,8 @@ func (g *GRPCServer) GetSoChiTietTaiKhoan(
 		GroupSameItem:    int(req.GetGroupSameItem()),
 		IsParentNode:     req.GetIsParentNode(),
 		ClusterID:        req.GetClusterId(),
+
+		AccountingStartDate: req.GetAccountingStartDate(),
 	}
 
 	// Message đầu tiên chỉ mang total_rows (header) để client hiện "x/y dòng"
