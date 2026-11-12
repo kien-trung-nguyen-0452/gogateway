@@ -7,6 +7,66 @@ WITH ao AS
              WHERE company_id IN CAST([{{COMPANY_IDS}}] AS Array(UUID))
 GROUP BY id
 HAVING argMax(__deleted, __source_ts_ms) = 0
+    ),
+    cat_scope AS
+     (
+SELECT arrayJoin(CAST([{{COMPANY_IDS}}] AS Array(UUID))) AS cid
+UNION ALL
+SELECT assumeNotNull(parent_id)
+FROM eb.eb_organization_unit FINAL
+WHERE id IN CAST([{{COMPANY_IDS}}] AS Array(UUID)) AND parent_id IS NOT NULL
+    ),
+    ei AS
+    (
+SELECT id,
+    any(ifNull(expense_item_code, '')) AS code,
+    any(ifNull(expense_item_name, '')) AS name
+FROM eb.expense_item FINAL
+WHERE company_id IS NULL OR company_id IN (SELECT cid FROM cat_scope)
+GROUP BY id
+    ),
+    bi AS
+    (
+SELECT id,
+    any(ifNull(budget_item_code, '')) AS code,
+    any(ifNull(budget_item_name, '')) AS name
+FROM eb.budget_item FINAL
+WHERE company_id IS NULL OR company_id IN (SELECT cid FROM cat_scope)
+GROUP BY id
+    ),
+    eo AS
+    (
+SELECT id,
+    any(ifNull(organization_unit_code, '')) AS code,
+    any(ifNull(organization_unit_name, '')) AS name
+FROM eb.eb_organization_unit FINAL
+GROUP BY id
+    ),
+    cs AS
+    (
+SELECT id,
+    any(ifNull(cost_set_code, '')) AS code,
+    any(ifNull(cost_set_name, '')) AS name
+FROM eb.cost_set FINAL
+WHERE company_id IS NULL OR company_id IN (SELECT cid FROM cat_scope)
+GROUP BY id
+    ),
+    em AS
+    (
+SELECT id,
+    any(ifNull(no, '')) AS no
+FROM eb.em_contract FINAL
+WHERE company_id IS NULL OR company_id IN (SELECT cid FROM cat_scope)
+GROUP BY id
+    ),
+    stc AS
+    (
+SELECT id,
+    any(ifNull(statistics_code, '')) AS code,
+    any(ifNull(statistics_code_name, '')) AS name
+FROM eb.statistics_code FINAL
+WHERE company_id IS NULL OR company_id IN (SELECT cid FROM cat_scope)
+GROUP BY id
     )
 SELECT
     {{KEY_ID_EXPR}}                                  AS key_id,
