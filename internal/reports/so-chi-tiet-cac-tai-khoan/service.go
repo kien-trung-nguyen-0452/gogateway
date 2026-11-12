@@ -1063,23 +1063,22 @@ const (
 		", no ASC NULLS FIRST, order_priority ASC NULLS FIRST, reference_id, key_id"
 )
 
-// Sáu danh mục trên dòng sổ cái (CTE ei/bi/eo/cs/em/stc trong query.sql), khớp
-// các LEFT JOIN ExpenseItem/BudgetItem/EbOrganizationUnit/CostSet/EMContract/
-// StatisticsCode của Proc_SO_CHI_TIET_CAC_TAI_KHOAN. Thứ tự cột phải khớp scanRow.
-// Chế độ gộp: proc trả NULL → hằng chuỗi rỗng, cùng kiểu String với nhánh chi tiết.
 const (
-	catalogJoins = "LEFT JOIN ei ON ei.id = f.expense_item_id\n" +
-		"LEFT JOIN bi ON bi.id = f.budget_item_id\n" +
-		"LEFT JOIN eo ON eo.id = f.department_id\n" +
-		"LEFT JOIN cs ON cs.id = f.cost_set_id\n" +
-		"LEFT JOIN em ON em.id = f.contract_id\n" +
-		"LEFT JOIN stc ON stc.id = f.statistics_code_id"
-	catalogColumnsDetail = "ei.code AS expense_item_code, ei.name AS expense_item_name, " +
-		"bi.code AS budget_item_code, bi.name AS budget_item_name, " +
-		"eo.code AS organization_unit_code, eo.name AS organization_unit_name, " +
-		"cs.code AS cost_set_code, cs.name AS cost_set_name, " +
-		"em.no AS contract_no, " +
-		"stc.code AS statistics_code_code, stc.name AS statistics_code_name"
+	zeroUUID = "toUUID('00000000-0000-0000-0000-000000000000')"
+
+	catalogJoins = ""
+
+	catalogColumnsDetail = "dictGetOrDefault('eb.dict_expense_item', 'expense_item_code', tuple(ifNull(f.expense_item_id, " + zeroUUID + ")), '') AS expense_item_code, " +
+		"dictGetOrDefault('eb.dict_expense_item', 'expense_item_name', tuple(ifNull(f.expense_item_id, " + zeroUUID + ")), '') AS expense_item_name, " +
+		"dictGetOrDefault('eb.dict_budget_item', 'budget_item_code', tuple(ifNull(f.budget_item_id, " + zeroUUID + ")), '') AS budget_item_code, " +
+		"dictGetOrDefault('eb.dict_budget_item', 'budget_item_name', tuple(ifNull(f.budget_item_id, " + zeroUUID + ")), '') AS budget_item_name, " +
+		"dictGetOrDefault('eb.dict_eb_organization_unit', 'organization_unit_code', tuple(ifNull(f.department_id, " + zeroUUID + ")), '') AS organization_unit_code, " +
+		"dictGetOrDefault('eb.dict_eb_organization_unit', 'organization_unit_name', tuple(ifNull(f.department_id, " + zeroUUID + ")), '') AS organization_unit_name, " +
+		"dictGetOrDefault('eb.dict_cost_set', 'cost_set_code', tuple(ifNull(f.cost_set_id, " + zeroUUID + ")), '') AS cost_set_code, " +
+		"dictGetOrDefault('eb.dict_cost_set', 'cost_set_name', tuple(ifNull(f.cost_set_id, " + zeroUUID + ")), '') AS cost_set_name, " +
+		"dictGetOrDefault('eb.dict_em_contract', 'no', tuple(ifNull(f.contract_id, " + zeroUUID + ")), '') AS contract_no, " +
+		"dictGetOrDefault('eb.dict_statistics_code', 'statistics_code', tuple(ifNull(f.statistics_code_id, " + zeroUUID + ")), '') AS statistics_code_code, " +
+		"dictGetOrDefault('eb.dict_statistics_code', 'statistics_code_name', tuple(ifNull(f.statistics_code_id, " + zeroUUID + ")), '') AS statistics_code_name"
 	catalogColumnsGrouped = "'' AS expense_item_code, '' AS expense_item_name, " +
 		"'' AS budget_item_code, '' AS budget_item_name, " +
 		"'' AS organization_unit_code, '' AS organization_unit_name, " +
