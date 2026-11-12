@@ -1067,6 +1067,21 @@ const (
 // các LEFT JOIN ExpenseItem/BudgetItem/EbOrganizationUnit/CostSet/EMContract/
 // StatisticsCode của Proc_SO_CHI_TIET_CAC_TAI_KHOAN. Thứ tự cột phải khớp scanRow.
 // Chế độ gộp: proc trả NULL → hằng chuỗi rỗng, cùng kiểu String với nhánh chi tiết.
+//
+// NGUYÊN NHÂN rỗng đã XÁC NHẬN (không phải suy đoán): 6 bảng danh mục trên
+// ClickHouse thật (CH_HOST=10.100.112.47, do config.go mặc định) có DÒNG TRÙNG
+// id chưa merge (query.sql ghi nhận thực tế: mọi id có đúng 2 dòng vật lý).
+// any(ifNull(col, '')) không đảm bảo luôn chọn đúng dòng mới nhất, dẫn tới rỗng
+// không ổn định. Trước đó tưởng nhầm là bug do nhánh "dev" test không ra lỗi —
+// hoá ra nhánh dev chỉ đang trỏ CH_HOST khác (10.100.120.64, cấu hình cục bộ
+// chưa commit trong config.go) với dữ liệu sạch hơn, KHÔNG phải do code khác.
+//
+// Dùng FINAL ngay trên bảng nguồn (eb.expense_item FINAL, ...): không cần biết
+// tên cột version/dedup thật của bảng (đã thử argMax(__source_ts_ms)/argMax(_version)
+// đều sai tên cột trên ClickHouse thật) — ClickHouse tự dedup ReplacingMergeTree
+// đúng theo cột mà bảng được khai báo. any() sau đó an toàn vì mỗi id chỉ còn 1
+// dòng sau merge. Đánh đổi: FINAL tốn CPU hơn GROUP BY+argMax/dictGetOrDefault,
+// chấp nhận được vì đây là bảng danh mục nhỏ, không phải bảng fact lớn.
 const (
 	catalogJoins = "LEFT JOIN ei ON ei.id = f.expense_item_id\n" +
 		"LEFT JOIN bi ON bi.id = f.budget_item_id\n" +
