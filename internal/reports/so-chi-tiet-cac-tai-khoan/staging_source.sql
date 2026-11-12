@@ -91,9 +91,6 @@
     ON gl.DetailID = gld.DetailID AND gl.ReferenceID = gld.ReferenceID
     WHERE gl.__deleted = 0 AND gld.__deleted = 0
       AND gl.CompanyID IN CAST([{{COMPANY_IDS}}] AS Array(UUID))
-    -- gld.CompanyID: cột chọn lọc quan trọng nhất trong subquery này — xem
-    -- ghi chú "FIX THẬT" ở trên. Thiếu dòng này thì gld.Account một mình
-    -- không đủ chọn lọc (mã tài khoản dùng chung nhiều công ty).
       AND gld.CompanyID IN CAST([{{COMPANY_IDS}}] AS Array(UUID))
       AND gld.Account IN ({{ACCOUNT_NUMBERS}})
       AND toDate(gl.PostedDate) <= toDate('{{TO_DATE}}')

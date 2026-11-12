@@ -1063,44 +1063,19 @@ const (
 		", no ASC NULLS FIRST, order_priority ASC NULLS FIRST, reference_id, key_id"
 )
 
-// Sáu danh mục trên dòng sổ cái — tra qua ClickHouse Dictionary (eb.dict_expense_item,
-// eb.dict_budget_item, eb.dict_eb_organization_unit, eb.dict_cost_set, eb.dict_em_contract,
-// eb.dict_statistics_code), cùng tên dictionary mà so-chi-tiet-vat-lieu-hang-hoa/query.sql
-// đang dùng để tra đúng 6 danh mục này. Thứ tự cột phải khớp scanRow. Chế độ gộp: proc trả
-// NULL → hằng chuỗi rỗng, cùng kiểu String với nhánh chi tiết.
-//
-// LỊCH SỬ (đã thử lần lượt, không dùng nữa):
-//  1. JOIN thẳng CTE ei/bi/eo/cs/em/stc dùng any(ifNull(col, '')) trên bảng gốc eb.expense_item/
-//     eb.budget_item/... — any() chọn một dòng vật lý bất kỳ trong số các bản ghi CDC trùng id
-//     (ReplacingMergeTree chưa merge, đã xác nhận mọi id có 2 dòng trùng), có thể trúng bản cũ
-//     → ra rỗng không ổn định.
-//  2. argMax(col, __source_ts_ms)/argMax(col, _version) — cả 2 tên cột đều không tồn tại trên
-//     ClickHouse thật ("Unknown identifier").
-//  3. FINAL trên bảng nguồn — dedup đúng nhưng countByAccount() chạy LẠI ĐÚNG detailSQL (gồm cả
-//     phần CATALOG) để đếm tổng, tức FINAL bị chạy 2 lần/request → quá nặng, khiến câu đếm lỗi/
-//     timeout, bị nuốt lỗi (xem comment countByAccount) → mất luôn "total", còn dữ liệu chi tiết
-//     vẫn không lên.
-//
-// dictGetOrDefault chỉ là point-lookup, không JOIN/không merge bảng — rẻ hơn hẳn FINAL, không bị
-// nhân đôi chi phí qua countByAccount, cũng không cần biết tên cột version/dedup của bảng gốc.
 const (
-	zeroUUID = "toUUID('00000000-0000-0000-0000-000000000000')"
-
-	// Không còn JOIN bảng gốc nào nữa — giữ hằng số rỗng để lời gọi ReplaceAll
-	// ở buildDetailQuery khỏi phải sửa, {{CATALOG_JOINS}} chỉ còn là chuỗi rỗng.
-	catalogJoins = ""
-
-	catalogColumnsDetail = "dictGetOrDefault('eb.dict_expense_item', 'expense_item_code', tuple(ifNull(f.expense_item_id, " + zeroUUID + ")), '') AS expense_item_code, " +
-		"dictGetOrDefault('eb.dict_expense_item', 'expense_item_name', tuple(ifNull(f.expense_item_id, " + zeroUUID + ")), '') AS expense_item_name, " +
-		"dictGetOrDefault('eb.dict_budget_item', 'budget_item_code', tuple(ifNull(f.budget_item_id, " + zeroUUID + ")), '') AS budget_item_code, " +
-		"dictGetOrDefault('eb.dict_budget_item', 'budget_item_name', tuple(ifNull(f.budget_item_id, " + zeroUUID + ")), '') AS budget_item_name, " +
-		"dictGetOrDefault('eb.dict_eb_organization_unit', 'organization_unit_code', tuple(ifNull(f.department_id, " + zeroUUID + ")), '') AS organization_unit_code, " +
-		"dictGetOrDefault('eb.dict_eb_organization_unit', 'organization_unit_name', tuple(ifNull(f.department_id, " + zeroUUID + ")), '') AS organization_unit_name, " +
-		"dictGetOrDefault('eb.dict_cost_set', 'cost_set_code', tuple(ifNull(f.cost_set_id, " + zeroUUID + ")), '') AS cost_set_code, " +
-		"dictGetOrDefault('eb.dict_cost_set', 'cost_set_name', tuple(ifNull(f.cost_set_id, " + zeroUUID + ")), '') AS cost_set_name, " +
-		"dictGetOrDefault('eb.dict_em_contract', 'no', tuple(ifNull(f.contract_id, " + zeroUUID + ")), '') AS contract_no, " +
-		"dictGetOrDefault('eb.dict_statistics_code', 'statistics_code', tuple(ifNull(f.statistics_code_id, " + zeroUUID + ")), '') AS statistics_code_code, " +
-		"dictGetOrDefault('eb.dict_statistics_code', 'statistics_code_name', tuple(ifNull(f.statistics_code_id, " + zeroUUID + ")), '') AS statistics_code_name"
+	catalogJoins = "LEFT JOIN ei ON ei.id = f.expense_item_id\n" +
+		"LEFT JOIN bi ON bi.id = f.budget_item_id\n" +
+		"LEFT JOIN eo ON eo.id = f.department_id\n" +
+		"LEFT JOIN cs ON cs.id = f.cost_set_id\n" +
+		"LEFT JOIN em ON em.id = f.contract_id\n" +
+		"LEFT JOIN stc ON stc.id = f.statistics_code_id"
+	catalogColumnsDetail = "ei.code AS expense_item_code, ei.name AS expense_item_name, " +
+		"bi.code AS budget_item_code, bi.name AS budget_item_name, " +
+		"eo.code AS organization_unit_code, eo.name AS organization_unit_name, " +
+		"cs.code AS cost_set_code, cs.name AS cost_set_name, " +
+		"em.no AS contract_no, " +
+		"stc.code AS statistics_code_code, stc.name AS statistics_code_name"
 	catalogColumnsGrouped = "'' AS expense_item_code, '' AS expense_item_name, " +
 		"'' AS budget_item_code, '' AS budget_item_name, " +
 		"'' AS organization_unit_code, '' AS organization_unit_name, " +
