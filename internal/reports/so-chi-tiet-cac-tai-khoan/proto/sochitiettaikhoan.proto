@@ -127,8 +127,6 @@ message SoChiTietTaiKhoanRow {
   // Client phai bo qua message nay khi dung danh sach dong.
   int64 total_rows = 32;
 
-  // 32 = total_rows (EBW-65626, xem core-grpc-contract) — khong dung so nay.
-
   // ── DANH MUC TREN DONG SO CAI ────────────────────────────────────────────
   // GL.ExpenseItemID / BudgetItemID / DepartmentID / CostSetID / ContractID /
   // StatisticsCodeID. Proc_SO_CHI_TIET_CAC_TAI_KHOAN chi tra o che do CHI TIET;
