@@ -1055,30 +1055,31 @@ func (s *Service) filterAccountsByCurrency(
 	return out, nil
 }
 
-// mainCurrency tra ve dong tien hach toan.
+// mainCurrency tra ve dong tien hach toan CUA CONG TY.
 //
-// Uu tien dim_currency.is_base_currency; khong co thi suy tu fact.
+// Uu tien dict_eb_organization_unit.currency_id — dung nguon proc dung
+// (EbOrganizationUnit.CurrencyID, dong 280), theo TUNG cong ty. Khong co thi
+// suy tu fact.
 //
-// ── LUU Y: dim_currency KHONG CO company_id ─────────────────────────────────
-// Day la dim TOAN CUC — mot dong tien goc cho ca he thong. Proc thi lay theo
-// TUNG cong ty (EbOrganizationUnit.CurrencyID, dong 280). Hai cach chi lech
-// khi cac cong ty trong he thong dung dong tien hach toan KHAC nhau; luc do
-// phai bo sung company_id vao dim (hoac cot currency vao dim_org_unit) va sua
-// ham nay.
+// KHONG doc eb_dwh.dim_currency: bang nay KHONG TON TAI tren ClickHouse prod
+// (2026-11-27, Code 60 UNKNOWN_TABLE). Loi bi nuot nen moi lan chon loai tien
+// cu the deu roi xuong mainCurrencyFromFact — quet toan bo lich su fact FINAL
+// cua cong ty, co the 2 lan/bao cao — ma khong ai biet.
 func (s *Service) mainCurrency(ctx context.Context, companyID string) (string, error) {
-	if c, err := s.baseCurrencyFromDim(ctx); err == nil && c != "" {
+	c, err := s.currencyFromOrgDict(ctx, companyID)
+	if err == nil && c != "" {
 		return c, nil
 	}
+	log.Printf("so-ke-toan-chi-tiet-quy-tien-mat: khong lay duoc dong tien tu dict_eb_organization_unit (company=%s, err=%v) - suy tu fact", companyID, err)
 	return s.mainCurrencyFromFact(ctx, companyID)
 }
 
-// baseCurrencyFromDim doc dong tien goc tu dim_currency.
-func (s *Service) baseCurrencyFromDim(ctx context.Context) (string, error) {
-	sql := `
-		SELECT currency_code
-		FROM eb_dwh.dim_currency
-		WHERE is_base_currency = 1 AND is_active = 1
-		LIMIT 1`
+// currencyFromOrgDict doc dong tien hach toan cua cong ty tu dictionary
+// eb.dict_eb_organization_unit — cung nguon so-chi-tiet-vat-lieu-hang-hoa dang
+// dung. Khong co thi tra ve rong.
+func (s *Service) currencyFromOrgDict(ctx context.Context, companyID string) (string, error) {
+	sql := fmt.Sprintf(`
+		SELECT dictGetOrDefault('eb.dict_eb_organization_unit', 'currency_id', '%s', '')`, companyID)
 
 	rows, err := s.conn.Query(ctx, sql)
 	if err != nil {
@@ -1097,7 +1098,7 @@ func (s *Service) baseCurrencyFromDim(ctx context.Context) (string, error) {
 }
 
 // mainCurrencyFromFact suy dong tien hach toan TU CHINH SO LIEU — phuong an du
-// phong khi dim_currency chua co du lieu.
+// phong khi dict_eb_organization_unit khong co dong tien cua cong ty.
 //
 // But toan ghi bang DONG TIEN HACH TOAN co so quy doi BANG so nguyen te (khong
 // quy doi gi); but toan ngoai te thi hai cot khac nhau. Nen dong tien xuat hien
