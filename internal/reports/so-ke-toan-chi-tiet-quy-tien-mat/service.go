@@ -37,14 +37,17 @@ package so_ke_toan_chi_tiet_quy_tien_mat
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
@@ -165,11 +168,6 @@ func (s *Service) StreamSoQuyWithTotal(
 		noCol = "no_mbook"
 	}
 
-	companyIDs, err := s.resolveCompanyScope(ctx, p)
-	if err != nil {
-		return 0, fmt.Errorf("resolve company scope: %w", err)
-	}
-
 	accounts := cleanAccounts(p.AccountNumbers)
 	if len(accounts) == 0 {
 		return 0, fmt.Errorf("khong con tai khoan nao sau khi loc")
@@ -180,6 +178,9 @@ func (s *Service) StreamSoQuyWithTotal(
 		}
 	}
 
+	// Ba tra cứu dưới đây không phụ thuộc nhau — chạy song song để không cộng
+	// dồn round-trip ClickHouse tuần tự (giống so-chi-tiet-cac-tai-khoan).
+	//
 	// LUON mo rong xuong tai khoan con — khong co co bat/tat.
 	//
 	// Ban JDBC cu lam viec nay o Java (DynamicReportQuyServiceImpl goi
@@ -190,9 +191,43 @@ func (s *Service) StreamSoQuyWithTotal(
 	// Danh sach sau khi mo rong chua CA cha lan con (xem expandAccounts), nen
 	// ton dau ky cua tai khoan cha phai cong don theo cay — viec do do
 	// rollupOpeningBalances() lam ngay ben duoi.
-	accounts, err = s.expandAccounts(ctx, p.PrimaryCompanyID, accounts)
-	if err != nil {
-		return 0, fmt.Errorf("expand accounts: %w", err)
+	//
+	// Đồng tiền hạch toán chỉ tra MỘT lần và dùng chung cho filterAccountsByCurrency
+	// lẫn isForeignCurrency (trước đây tra hai lần, mỗi lần có thể quét cả lịch sử fact).
+	var (
+		companyIDs                  []string
+		mainCcy                     string
+		scopeErr, expandErr, ccyErr error
+	)
+	needCcy := p.CurrencyID != "" && p.CurrencyID != "TH"
+	var wgScope sync.WaitGroup
+	wgScope.Add(2)
+	go func() {
+		defer wgScope.Done()
+		companyIDs, scopeErr = s.resolveCompanyScope(ctx, p)
+	}()
+	go func() {
+		defer wgScope.Done()
+		accounts, expandErr = s.expandAccounts(ctx, p.PrimaryCompanyID, accounts)
+	}()
+	if needCcy {
+		wgScope.Add(1)
+		go func() {
+			defer wgScope.Done()
+			mainCcy, ccyErr = s.mainCurrency(ctx, p.PrimaryCompanyID)
+		}()
+	}
+	wgScope.Wait()
+	if scopeErr != nil {
+		return 0, fmt.Errorf("resolve company scope: %w", scopeErr)
+	}
+	if expandErr != nil {
+		return 0, fmt.Errorf("expand accounts: %w", expandErr)
+	}
+	if ccyErr != nil {
+		// Giữ hành vi cũ: không xác định được đồng tiền hạch toán thì bỏ qua lọc
+		// theo loại tiền của tài khoản và coi như không phải ngoại tệ.
+		mainCcy = ""
 	}
 
 	// Loc theo LOAI TIEN cua tai khoan — khac han currencyFilter() von loc theo
@@ -205,7 +240,7 @@ func (s *Service) StreamSoQuyWithTotal(
 	// @tbDataGLDK. Nen chon USD/JPY thi tai khoan VND (vd 1113, 1111) van hien
 	// cap "So ton dau ky" + "Cong nhom" rong. Truoc day DWH cat luon tai khoan
 	// khoi `accounts` nen mat cac dong do.
-	dataAccounts, err := s.filterAccountsByCurrency(ctx, p.PrimaryCompanyID, accounts, p)
+	dataAccounts, err := s.filterAccountsByCurrency(ctx, p.PrimaryCompanyID, accounts, p, mainCcy)
 	if err != nil {
 		return 0, fmt.Errorf("filter accounts by currency: %w", err)
 	}
@@ -217,18 +252,58 @@ func (s *Service) StreamSoQuyWithTotal(
 	// Nhanh ngoai te cua proc co dieu kien loc so tien rieng — xem
 	// foreignAmountFilter(). PHAI set truoc loadOpeningBalances va
 	// buildDetailQuery vi ca hai deu ap dieu kien nay.
-	if p.CurrencyID != "" && p.CurrencyID != "TH" {
-		if main, err := s.mainCurrency(ctx, p.PrimaryCompanyID); err == nil && main != "" {
-			p.isForeignCurrency = p.CurrencyID != main
+	if needCcy && mainCcy != "" {
+		p.isForeignCurrency = p.CurrencyID != mainCcy
+	}
+
+	// Truy vấn PHÁT SINH chỉ phụ thuộc companyIDs/dataAccounts (đã có) chứ không
+	// phụ thuộc tồn đầu kỳ, nên khởi chạy ngay, song song với tồn đầu kỳ và cây tài
+	// khoản; thời gian ≈ max(ba câu) thay vì cộng dồn. Dòng phát sinh chỉ được ĐỌC
+	// sau khi tồn đầu kỳ xong (walker cần sddkMap).
+	var detailCh chan detailResult
+	detailCtx, cancelDetail := context.WithCancel(ctx)
+	defer cancelDetail()
+	if hasData {
+		detailSQL := buildDetailQuery(companyIDs, dataAccounts, p, noCol, s.useStaging)
+		detailCh = make(chan detailResult, 1)
+		go func() {
+			r, e := s.conn.Query(detailStagingCtx(detailCtx, s.useStaging), detailSQL)
+			detailCh <- detailResult{rows: r, err: e}
+		}()
+	}
+	abortDetail := func() {
+		if detailCh != nil {
+			cancelDetail()
+			drainDetail(detailCh)
 		}
 	}
 
-	sddkMap := map[string]balance{}
+	var (
+		sddkMap         = map[string]balance{}
+		descendants     map[string][]string
+		balErr, descErr error
+	)
+	var wgLookup sync.WaitGroup
+	wgLookup.Add(1)
+	go func() {
+		defer wgLookup.Done()
+		descendants, descErr = s.loadDescendants(ctx, p.PrimaryCompanyID, accounts)
+	}()
 	if hasData {
-		sddkMap, err = s.loadOpeningBalances(ctx, companyIDs, dataAccounts, p)
-		if err != nil {
-			return 0, fmt.Errorf("load opening balances: %w", err)
-		}
+		wgLookup.Add(1)
+		go func() {
+			defer wgLookup.Done()
+			sddkMap, balErr = s.loadOpeningBalances(ctx, companyIDs, dataAccounts, p)
+		}()
+	}
+	wgLookup.Wait()
+	if balErr != nil {
+		abortDetail()
+		return 0, fmt.Errorf("load opening balances: %w", balErr)
+	}
+	if descErr != nil {
+		abortDetail()
+		return 0, fmt.Errorf("rollup opening balances: %w", descErr)
 	}
 
 	// Cong don theo cay: tai khoan cha ("111") phai gom ton dau ky ca nhanh con.
@@ -239,10 +314,7 @@ func (s *Service) StreamSoQuyWithTotal(
 	//
 	// descendants dung tiep cho walker: dong Cong nhom cua tai khoan cha lay
 	// SoTon = TONG SoTon cac dong Cong nhom con (xem walker.closeAccount).
-	sddkMap, descendants, err := s.rollupOpeningBalances(ctx, p.PrimaryCompanyID, accounts, sddkMap)
-	if err != nil {
-		return 0, fmt.Errorf("rollup opening balances: %w", err)
-	}
+	sddkMap = rollupOpeningBalances(accounts, sddkMap, descendants)
 
 	// walker dung `accounts` DAY DU — flushEmptyBefore()/finish() phat cap dong
 	// rong cho tai khoan khong co phat sinh. dataAccounts giu nguyen thu tu
@@ -261,7 +333,11 @@ func (s *Service) StreamSoQuyWithTotal(
 	}
 
 	if hasData {
-		if err := s.pushDetailRows(ctx, w, buildDetailQuery(companyIDs, dataAccounts, p, noCol, s.useStaging)); err != nil {
+		detail := <-detailCh
+		if detail.err != nil {
+			return 0, fmt.Errorf("query error: %w", detail.err)
+		}
+		if err := pushDetailRows(ctx, w, detail.rows); err != nil {
 			return 0, err
 		}
 	}
@@ -273,12 +349,22 @@ func (s *Service) StreamSoQuyWithTotal(
 	return time.Since(start).Milliseconds(), nil
 }
 
-// pushDetailRows chay query phat sinh trong ky va day tung dong vao walker.
-func (s *Service) pushDetailRows(ctx context.Context, w *walker, sql string) error {
-	rows, err := s.conn.Query(ctx, sql)
-	if err != nil {
-		return fmt.Errorf("query error: %w", err)
+// detailResult: kết quả khởi chạy truy vấn phát sinh ở goroutine riêng.
+type detailResult struct {
+	rows driver.Rows
+	err  error
+}
+
+// drainDetail đợi truy vấn phát sinh (đã bị hủy context) trả về rồi đóng rows,
+// tránh rò kết nối khi thoát sớm.
+func drainDetail(ch <-chan detailResult) {
+	if r := <-ch; r.rows != nil {
+		_ = r.rows.Close()
 	}
+}
+
+// pushDetailRows đọc kết quả query phát sinh trong kỳ và đẩy từng dòng vào walker.
+func pushDetailRows(ctx context.Context, w *walker, rows driver.Rows) error {
 	defer rows.Close()
 
 	for rows.Next() {
@@ -796,7 +882,7 @@ func buildDetailQuery(
 		sql = strings.ReplaceAll(sql, "{{GROUP_BY_CLAUSE}}", "")
 	}
 
-	return applyCommonPlaceholders(sql, companyIDs, accounts, p, useStaging)
+	return applyCommonPlaceholders(sql, companyIDs, accounts, p, useStaging, true)
 }
 
 // voucherDateFilter - chế độ KHÔNG GỘP phải lọc thêm NGÀY CHỨNG TỪ trong kỳ
@@ -825,7 +911,7 @@ func voucherDateFilter() string {
 }
 
 func buildOpeningQuery(companyIDs, accounts []string, p QueryParams, useStaging bool) string {
-	return applyCommonPlaceholders(openingTemplate, companyIDs, accounts, p, useStaging)
+	return applyCommonPlaceholders(openingTemplate, companyIDs, accounts, p, useStaging, false)
 }
 
 // ── PHƯƠNG PHÁP XÁC ĐỊNH SỐ DƯ ĐẦU KỲ ───────────────────────────────────────
@@ -849,6 +935,7 @@ func buildOpeningQuery(companyIDs, accounts []string, p QueryParams, useStaging 
 
 func applyCommonPlaceholders(
 	sql string, companyIDs, accounts []string, p QueryParams, useStaging bool,
+	pushFromBound bool,
 ) string {
 	accList := quoteJoin(accounts)
 
@@ -857,6 +944,19 @@ func applyCommonPlaceholders(
 		glSource = stagingSourceExpr
 	}
 	sql = strings.ReplaceAll(sql, "{{GL_SOURCE}}", glSource)
+
+	// Cận dưới ngày của nhánh staging — giống so-chi-tiet-cac-tai-khoan: đẩy CHÍNH
+	// vị từ `f.posted_date >= FROM_DATE` của query.sql (f.posted_date =
+	// toDate(gl.PostedDate)) vào truy vấn con trước JOIN, để cắt phân vùng/granule
+	// thay vì JOIN cả lịch sử công ty rồi mới lọc. INNER JOIN + vị từ chỉ trên cột
+	// gl => kết quả tương đương (đã so LAB 07/12/2026: 21.694 dòng, cùng hash).
+	// CHỈ câu phát sinh; tồn đầu kỳ cần toàn bộ lịch sử trước FROM_DATE. Phải thay
+	// TRƯỚC {{FROM_DATE}} bên dưới.
+	fromBound := ""
+	if useStaging && pushFromBound {
+		fromBound = "AND toDate(gl.PostedDate) >= toDate('{{FROM_DATE}}')"
+	}
+	sql = strings.ReplaceAll(sql, "{{STAGING_FROM_BOUND}}", fromBound)
 
 	sql = strings.ReplaceAll(sql, "{{COMPANY_IDS}}", quoteJoin(companyIDs))
 	sql = strings.ReplaceAll(sql, "{{FROM_DATE}}", p.FromDate)
@@ -984,14 +1084,14 @@ func (s *Service) expandAccounts(
 // hien thua tai khoan con hon lam bao cao trong.
 func (s *Service) filterAccountsByCurrency(
 	ctx context.Context, companyID string, accounts []string, p QueryParams,
+	mainCurrency string, // đồng tiền hạch toán đã tra sẵn ở StreamSoQuyWithTotal; rỗng = không xác định
 ) ([]string, error) {
 	// 'TH' = tong hop tat ca loai tien → khong loc.
 	if p.CurrencyID == "" || p.CurrencyID == "TH" {
 		return accounts, nil
 	}
 
-	mainCurrency, err := s.mainCurrency(ctx, companyID)
-	if err != nil || mainCurrency == "" {
+	if mainCurrency == "" {
 		return accounts, nil
 	}
 
@@ -1055,30 +1155,31 @@ func (s *Service) filterAccountsByCurrency(
 	return out, nil
 }
 
-// mainCurrency tra ve dong tien hach toan.
+// mainCurrency tra ve dong tien hach toan CUA CONG TY.
 //
-// Uu tien dim_currency.is_base_currency; khong co thi suy tu fact.
+// Uu tien dict_eb_organization_unit.currency_id — dung nguon proc dung
+// (EbOrganizationUnit.CurrencyID, dong 280), theo TUNG cong ty. Khong co thi
+// suy tu fact.
 //
-// ── LUU Y: dim_currency KHONG CO company_id ─────────────────────────────────
-// Day la dim TOAN CUC — mot dong tien goc cho ca he thong. Proc thi lay theo
-// TUNG cong ty (EbOrganizationUnit.CurrencyID, dong 280). Hai cach chi lech
-// khi cac cong ty trong he thong dung dong tien hach toan KHAC nhau; luc do
-// phai bo sung company_id vao dim (hoac cot currency vao dim_org_unit) va sua
-// ham nay.
+// KHONG doc eb_dwh.dim_currency: bang nay KHONG TON TAI tren ClickHouse prod
+// (2026-11-27, Code 60 UNKNOWN_TABLE) lan LAB (2026-12-07). Loi bi nuot nen moi
+// lan chon loai tien cu the deu roi xuong mainCurrencyFromFact — quet toan bo
+// lich su fact FINAL cua cong ty, truoc day 2 lan/bao cao (do LAB: ~0,45 s/lan).
+// dim_currency con la dim TOAN CUC, trong khi LAB co 2 cong ty hach toan USD.
 func (s *Service) mainCurrency(ctx context.Context, companyID string) (string, error) {
-	if c, err := s.baseCurrencyFromDim(ctx); err == nil && c != "" {
+	c, err := s.currencyFromOrgDict(ctx, companyID)
+	if err == nil && c != "" {
 		return c, nil
 	}
+	log.Printf("so-ke-toan-chi-tiet-quy-tien-mat: khong lay duoc dong tien tu dict_eb_organization_unit (company=%s, err=%v) - suy tu fact", companyID, err)
 	return s.mainCurrencyFromFact(ctx, companyID)
 }
 
-// baseCurrencyFromDim doc dong tien goc tu dim_currency.
-func (s *Service) baseCurrencyFromDim(ctx context.Context) (string, error) {
-	sql := `
-		SELECT currency_code
-		FROM eb_dwh.dim_currency
-		WHERE is_base_currency = 1 AND is_active = 1
-		LIMIT 1`
+// currencyFromOrgDict doc dong tien hach toan cua cong ty tu dictionary
+// eb.dict_eb_organization_unit (khoa phuc tuple(id)). Khong co thi tra ve rong.
+func (s *Service) currencyFromOrgDict(ctx context.Context, companyID string) (string, error) {
+	sql := fmt.Sprintf(`
+		SELECT dictGetOrDefault('eb.dict_eb_organization_unit', 'currency_id', tuple(toUUID('%s')), '')`, companyID)
 
 	rows, err := s.conn.Query(ctx, sql)
 	if err != nil {
@@ -1097,7 +1198,7 @@ func (s *Service) baseCurrencyFromDim(ctx context.Context) (string, error) {
 }
 
 // mainCurrencyFromFact suy dong tien hach toan TU CHINH SO LIEU — phuong an du
-// phong khi dim_currency chua co du lieu.
+// phong khi dict_eb_organization_unit khong co dong tien cua cong ty.
 //
 // But toan ghi bang DONG TIEN HACH TOAN co so quy doi BANG so nguyen te (khong
 // quy doi gi); but toan ngoai te thi hai cot khac nhau. Nen dong tien xuat hien
@@ -1146,7 +1247,23 @@ func (s *Service) mainCurrencyFromFact(ctx context.Context, companyID string) (s
 func (s *Service) loadOpeningBalances(
 	ctx context.Context, companyIDs, accounts []string, p QueryParams,
 ) (map[string]balance, error) {
-	rows, err := s.conn.Query(ctx, buildOpeningQuery(companyIDs, accounts, p, s.useStaging))
+	sql := buildOpeningQuery(companyIDs, accounts, p, s.useStaging)
+	if !s.useStaging {
+		return s.runOpening(ctx, sql)
+	}
+	// Nhánh staging — giống so-chi-tiet-cac-tai-khoan: parallel_hash trước (không
+	// spill ra đĩa, vượt max_bytes_in_join thì lỗi), gặp lỗi bộ nhớ/giới hạn JOIN
+	// thì chạy lại ĐÚNG câu đó bằng grace_hash (chậm hơn nhưng không vỡ bộ nhớ).
+	out, err := s.runOpening(openingStagingCtx(ctx), sql)
+	if err != nil && isJoinMemoryError(err) {
+		log.Printf("so-ke-toan-chi-tiet-quy-tien-mat: parallel_hash loi bo nho (%v), chay lai bang grace_hash", err)
+		return s.runOpening(detailStagingCtx(ctx, true), sql)
+	}
+	return out, err
+}
+
+func (s *Service) runOpening(ctx context.Context, sql string) (map[string]balance, error) {
+	rows, err := s.conn.Query(ctx, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -1183,16 +1300,13 @@ func (s *Service) loadOpeningBalances(
 // Luu y: KHONG cong don tich luy chong len nhau. Moi tai khoan lay tong cua
 // chinh no + toan bo hau due, doc tu ban goc `direct`, nen cay nhieu tang cung
 // khong bi dem trung.
-func (s *Service) rollupOpeningBalances(
-	ctx context.Context, companyID string, accounts []string,
-	direct map[string]balance,
-) (map[string]balance, map[string][]string, error) {
-	descendants, err := s.loadDescendants(ctx, companyID, accounts)
-	if err != nil {
-		return nil, nil, err
-	}
+//
+// descendants do loadDescendants nạp sẵn (chạy song song với tồn đầu kỳ).
+func rollupOpeningBalances(
+	accounts []string, direct map[string]balance, descendants map[string][]string,
+) map[string]balance {
 	if len(descendants) == 0 {
-		return direct, descendants, nil
+		return direct
 	}
 
 	out := make(map[string]balance, len(accounts))
@@ -1204,7 +1318,55 @@ func (s *Service) rollupOpeningBalances(
 		}
 		out[acc] = total
 	}
-	return out, descendants, nil
+	return out
+}
+
+// detailStagingCtx gắn setting JOIN cho nhánh staging, GIỐNG queryCtx của
+// so-chi-tiet-cac-tai-khoan: JOIN header×detail lúc query có thể dựng hash table
+// rất lớn trên prod (từng OOM khi test). grace_hash chia JOIN thành bucket và
+// spill ra đĩa khi vượt max_bytes_in_join thay vì vỡ bộ nhớ; chỉ đổi cách thực
+// thi, KHÔNG đổi kết quả. Nhánh fact không JOIN nên giữ nguyên.
+func detailStagingCtx(ctx context.Context, staging bool) context.Context {
+	if !staging {
+		return ctx
+	}
+	return clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+		"join_algorithm":    "grace_hash",
+		"max_bytes_in_join": stagingMaxBytesInJoin,
+		// Tắt nạp thống kê part để tối ưu thứ tự JOIN — xem queryCtx của
+		// so-chi-tiet-cac-tai-khoan (đo prod 14/10/2026: bỏ ~1 s chi phí lập kế
+		// hoạch mỗi truy vấn, kết quả giống hệt).
+		"allow_statistics_optimize": 0,
+	}))
+}
+
+// openingStagingCtx: setting cho truy vấn TỒN ĐẦU KỲ nhánh staging — parallel_hash
+// + trần 4 GB; vượt trần => lỗi 191/241, loadOpeningBalances chạy lại bằng
+// detailStagingCtx (grace_hash). Giống so-chi-tiet-cac-tai-khoan.
+func openingStagingCtx(ctx context.Context) context.Context {
+	return clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+		"join_algorithm":            "parallel_hash",
+		"max_bytes_in_join":         openingMaxBytesInJoin,
+		"allow_statistics_optimize": 0,
+	}))
+}
+
+const (
+	openingMaxBytesInJoin = 4 << 30
+	// stagingMaxBytesInJoin: ngưỡng RAM cho hash table JOIN trước khi grace_hash
+	// chia bucket/spill. 1 GB để chừa chỗ cho các query song song.
+	stagingMaxBytesInJoin = 1 << 30
+)
+
+// Mã lỗi ClickHouse khi bảng hash của JOIN vượt giới hạn / hết RAM truy vấn.
+const (
+	chErrSetSizeLimitExceeded = 191
+	chErrMemoryLimitExceeded  = 241
+)
+
+func isJoinMemoryError(err error) bool {
+	var ex *clickhouse.Exception
+	return errors.As(err, &ex) && (ex.Code == chErrSetSizeLimitExceeded || ex.Code == chErrMemoryLimitExceeded)
 }
 
 // loadDescendants tra ve map tai khoan -> danh sach HAU DUE (khong ke chinh no)
